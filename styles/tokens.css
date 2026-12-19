@@ -1,0 +1,57 @@
+:root {
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Light Mode: Studio Gallery White (SSENSE / COS / Aritzia aesthetic) */
+html[data-theme="light"] {
+  --bg: #FFFFFF;
+  --bg-subtle: #FAFAFA;
+  --tile: #F4F4F3;
+  --tile-hover: #ECECEB;
+  --surface: #FFFFFF;
+  --surface-2: #F4F4F5;
+  --ink: #09090B;
+  --ink-secondary: #52525B;
+  --ink-muted: #71717A;
+  --border: #E4E4E7;
+  --border-strong: #D4D4D8;
+
+  --accent: #09090B;
+  --accent-ink: #FFFFFF;
+  --accent-soft: #F4F4F5;
+  --danger: #DC2626;
+  --danger-soft: #FEF2F2;
+  --success: #15803D;
+  --warn: #B45309;
+  --warn-soft: #FFFBEB;
+}
+
+/* Dark Mode: Deep Studio Obsidian */
+html[data-theme="dark"] {
+  --bg: #09090B;
+  --bg-subtle: #0D0D10;
+  --tile: #141417;
+  --tile-hover: #1C1C20;
+  --surface: #111114;
+  --surface-2: #1A1A1E;
+  --ink: #FAFAFA;
+  --ink-secondary: #A1A1AA;
+  --ink-muted: #71717A;
+  --border: #27272A;
+  --border-strong: #3F3F46;
+
+  --accent: #FAFAFA;
+  --accent-ink: #09090B;
+  --accent-soft: #18181B;
+  --danger: #F87171;
+  --danger-soft: rgba(248, 113, 113, 0.12);
+  --success: #4ADE80;
+  --warn: #FBBF24;
+  --warn-soft: rgba(251, 191, 36, 0.1);
+}
