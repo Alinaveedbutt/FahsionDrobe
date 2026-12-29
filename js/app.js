@@ -7,43 +7,31 @@ import { NAMED_COLORS, processUploadedPhoto } from './color.js';
 import { generateOutfits, getSwapAlternatives } from './engine.js';
 import { computeWearStreak, getDefaultState, loadState, saveState } from './store.js';
 import {
-  animateDecryptedElements,
-  bindCardStackGestures,
-  emitClickSpark,
-  initInteractiveBits
-} from './bits/motion.js';
-import { renderDock } from './bits/Dock.js';
-import {
   renderAddItemSheet,
-  renderClosetView,
-  renderCreateView,
-  renderInspireView,
+  renderInspireDrawer,
   renderItemDetailSheet,
-  renderLooksView,
-  renderOnboardingView,
+  renderLooksDrawer,
+  renderMainApp,
   renderOutfitDetailSheet,
-  renderProfileView,
-  renderSlotSwapSheet,
-  renderStatsSheet
+  renderProfileDrawer,
+  renderSearchDrawer,
+  renderSlotSwapSheet
 } from './views.js';
 
 let state = loadState();
 
 const ui = {
-  activeTab: state.user.onboardingCompleted ? 'closet' : 'onboarding',
-  closetKind: 'clothing',
-  closetCategory: 'all',
+  closetKind: 'all',
   closetSearch: '',
   closetColorFilter: 'all',
-  closetSeasonFilter: 'all',
   closetStyleFilter: 'all',
   closetOnlyClean: false,
-  looksFilter: 'all',
+  dropFilter: 'all',
+  runwayIndex: 1, // Center look (Look 2) initially, matching Kerbside
+  runwayAutoplay: false,
+  hidePosterHud: false,
   inspireStyleId: state.user.tasteProfile?.favoriteStyles?.[0] || 'goth',
   create: {
-    step: 'picker', // 'picker' | 'results'
-    viewMode: 'stack', // 'stack' | 'grid'
-    deckIndex: 0,
     occasionId: null,
     styleIds: [],
     blendMode: false,
@@ -61,29 +49,32 @@ const ui = {
     genderExpression: state.user.tasteProfile?.genderExpression || 'fluid / no preference'
   },
   addDraft: null,
-  bulkQueue: []
+  bulkQueue: [],
+  activeDrawer: null
 };
 
-const viewportEl = document.getElementById('viewport');
-const dockMountEl = document.getElementById('dock-mount');
-const telemetryEl = document.getElementById('topbar-telemetry');
+const mainEl = document.getElementById('app-main');
+const savedBadgeEl = document.getElementById('saved-count-badge');
+const navEl = document.getElementById('sticky-nav');
 const backdropEl = document.getElementById('sheet-backdrop');
 const sheetEl = document.getElementById('sheet-panel');
 const toastStackEl = document.getElementById('toast-stack');
+const introEl = document.getElementById('intro-overlay');
 
-initInteractiveBits();
+let autoplayTimer = null;
 
-function applyTheme() {
-  const theme = state.theme || 'dark';
-  document.documentElement.setAttribute('data-theme', theme);
-  const svgIcon = theme === 'dark'
-    ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>'
-    : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+// Intro split-curtain reveal
+setTimeout(() => {
+  if (introEl) {
+    introEl.classList.add('done');
+    setTimeout(() => introEl.remove(), 700);
+  }
+}, 260);
 
-  document.querySelectorAll('.theme-icon-slot').forEach((el) => {
-    el.innerHTML = svgIcon;
-  });
-}
+// Sticky header hairline on scroll
+window.addEventListener('scroll', () => {
+  if (navEl) navEl.classList.toggle('fill', window.scrollY > 8);
+}, { passive: true });
 
 function showToast(message) {
   while (toastStackEl.children.length >= 2) {
@@ -96,17 +87,17 @@ function showToast(message) {
   setTimeout(() => {
     el.style.opacity = '0';
     setTimeout(() => el.remove(), 220);
-  }, 2600);
+  }, 2400);
 }
 
 function checkMilestones() {
   const activeCount = state.items.filter(i => !i.archivedFlag).length;
   const streak = computeWearStreak(state.wearLogs);
   const checks = [
-    { key: 'items_5', cond: activeCount >= 5, msg: 'Milestone: First 5 items added' },
-    { key: 'items_15', cond: activeCount >= 15, msg: 'Engine unlocked: 15+ wardrobe items' },
-    { key: 'first_save', cond: state.savedOutfits.length >= 1, msg: 'Milestone: First outfit saved' },
-    { key: 'streak_7', cond: streak >= 7, msg: 'Milestone: 7-day wear streak' }
+    { key: 'items_5', cond: activeCount >= 5, msg: 'First 5 items added' },
+    { key: 'items_15', cond: activeCount >= 15, msg: '15 items ready — Engine unlocked' },
+    { key: 'first_save', cond: state.savedOutfits.length >= 1, msg: 'First look saved' },
+    { key: 'streak_7', cond: streak >= 7, msg: '7-day wear streak' }
   ];
   for (const c of checks) {
     if (c.cond && !state.milestonesUnlocked.includes(c.key)) {
@@ -117,7 +108,7 @@ function checkMilestones() {
 }
 
 function createFreshDraft(overrides = {}) {
-  const kind = overrides.kind || (ui.closetKind === 'accessory' ? 'accessory' : 'clothing');
+  const kind = overrides.kind || 'clothing';
   const catList = kind === 'accessory' ? ACCESSORY_TABS : CLOTHING_CATEGORIES;
   const cat = catList[0];
   const subType = cat.subTypes[0];
@@ -145,57 +136,71 @@ function createFreshDraft(overrides = {}) {
   };
 }
 
-function openSheet(html) {
+function openSheet(html, drawerType = null) {
+  ui.activeDrawer = drawerType;
   sheetEl.innerHTML = html;
   backdropEl.classList.remove('hidden');
   sheetEl.classList.remove('hidden');
+  document.documentElement.style.overflow = 'hidden';
+  document.body.style.overflow = 'hidden';
 }
 
 function closeSheet() {
+  ui.activeDrawer = null;
   backdropEl.classList.add('hidden');
   sheetEl.classList.add('hidden');
   sheetEl.innerHTML = '';
+  document.documentElement.style.overflow = '';
+  document.body.style.overflow = '';
+}
+
+function syncDropProgress() {
+  const track = document.getElementById('drop-track');
+  const fill = document.getElementById('drop-prog-fill');
+  if (!track || !fill) return;
+  const update = () => {
+    const max = track.scrollWidth - track.clientWidth;
+    const ratio = max > 0 ? track.scrollLeft / max : 0;
+    fill.style.width = `${Math.max(20, Math.min(100, Math.round(20 + ratio * 80)))}%`;
+  };
+  track.addEventListener('scroll', update, { passive: true });
+  update();
+}
+
+function bindRunwaySwipe() {
+  const ring = document.getElementById('runway-ring');
+  if (!ring) return;
+  let startX = 0;
+  let dragging = false;
+  ring.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.tag')) return;
+    dragging = true;
+    startX = e.clientX;
+  });
+  ring.addEventListener('pointerup', (e) => {
+    if (!dragging) return;
+    dragging = false;
+    const dx = e.clientX - startX;
+    if (Math.abs(dx) > 42) {
+      stepRunway(dx < 0 ? 1 : -1);
+    }
+  });
+}
+
+function stepRunway(delta) {
+  const total = ui.create.result?.outfits?.length || 3;
+  ui.runwayIndex = (ui.runwayIndex + delta + total) % total;
+  render();
 }
 
 function render() {
-  applyTheme();
   saveState(state);
-
-  const activeCount = state.items.filter(i => !i.archivedFlag).length;
-  const cleanCount = state.items.filter(i => !i.archivedFlag && !i.laundryFlag).length;
-  if (telemetryEl) {
-    telemetryEl.textContent = `${cleanCount}/${activeCount} READY · ${state.savedOutfits.length} SAVED`;
+  if (savedBadgeEl) {
+    savedBadgeEl.textContent = `(${state.savedOutfits.length})`;
   }
-
-  if (dockMountEl) {
-    dockMountEl.innerHTML = renderDock(ui.activeTab);
-  }
-
-  if (ui.activeTab === 'onboarding') {
-    viewportEl.innerHTML = renderOnboardingView(state, ui);
-  } else if (ui.activeTab === 'closet') {
-    viewportEl.innerHTML = renderClosetView(state, ui);
-  } else if (ui.activeTab === 'create') {
-    viewportEl.innerHTML = renderCreateView(state, ui);
-  } else if (ui.activeTab === 'looks') {
-    viewportEl.innerHTML = renderLooksView(state, ui);
-  } else if (ui.activeTab === 'inspire') {
-    viewportEl.innerHTML = renderInspireView(state, ui);
-  } else if (ui.activeTab === 'profile') {
-    viewportEl.innerHTML = renderProfileView(state);
-  }
-
-  animateDecryptedElements(viewportEl);
-
-  // Bind swipe/drag physics for ReactBits CardStack when in Deck mode
-  const stackEl = document.getElementById('rb-card-stack');
-  if (stackEl) {
-    bindCardStackGestures(
-      stackEl,
-      (outfitId) => handleDislikeOutfit(outfitId),
-      (outfitId) => handleSaveOutfit(outfitId, null, true)
-    );
-  }
+  mainEl.innerHTML = renderMainApp(state, ui);
+  syncDropProgress();
+  bindRunwaySwipe();
 }
 
 function runOutfitGeneration() {
@@ -208,7 +213,6 @@ function runOutfitGeneration() {
   };
 
   c.isGenerating = true;
-  c.deckIndex = 0;
   render();
 
   setTimeout(() => {
@@ -224,275 +228,80 @@ function runOutfitGeneration() {
       tasteProfile: state.user.tasteProfile
     });
     c.isGenerating = false;
-    c.step = 'results';
+    ui.runwayIndex = 0;
     render();
-  }, 360);
+    document.getElementById('runway-ring')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, 340);
 }
 
 function findOutfitByRef(outfitId, comboKey) {
   const fromGen = ui.create.result?.outfits?.find(o => o.id === outfitId || (comboKey && o.comboKey === comboKey));
   if (fromGen) return fromGen;
-  return state.savedOutfits.find(o => o.comboKey === comboKey || o.id === outfitId);
+  const fromSaved = state.savedOutfits.find(o => o.comboKey === comboKey || o.id === outfitId);
+  if (fromSaved) return fromSaved;
+  // Also allow preview looks to be saved/worn directly!
+  const activeItems = state.items.filter(i => !i.archivedFlag);
+  const previewTop = activeItems.find(i => i.id === 'it_5') || activeItems[0];
+  const previewBot = activeItems.find(i => i.id === 'it_9') || activeItems[1];
+  const previewShoe = activeItems.find(i => i.id === 'it_15') || activeItems[2];
+  if (outfitId?.startsWith('prev_')) {
+    return {
+      id: outfitId,
+      comboKey: comboKey || [previewTop?.id, previewBot?.id, previewShoe?.id].filter(Boolean).sort().join('|'),
+      occasionId: 'casual_hangout',
+      styleIds: ['goth'],
+      styleLabel: 'Curated Closet Look',
+      score: 92,
+      reasonText: 'Assembled directly from your real wardrobe pieces.',
+      items: [previewTop, previewBot, previewShoe].filter(Boolean)
+    };
+  }
+  return null;
 }
 
-function handleSaveOutfit(outfitId, comboKey = null, advanceDeck = false, clickEvent = null) {
-  const outfit = findOutfitByRef(outfitId, comboKey);
-  if (!outfit) return;
-  const exists = state.savedOutfits.some(s => s.comboKey === outfit.comboKey);
-  if (!exists) {
-    state.savedOutfits.unshift({
-      ...outfit,
-      savedAt: new Date().toISOString(),
-      itemRefs: (outfit.items || []).map(i => ({
-        id: i.id,
-        name: i.name,
-        subType: i.subType,
-        primaryColorName: i.primaryColorName,
-        cutoutUrl: i.cutoutUrl
-      }))
-    });
-    state.reactions.push({
-      type: 'saved',
-      comboKey: outfit.comboKey,
-      itemIds: (outfit.items || []).map(i => i.id),
-      createdAt: new Date().toISOString()
-    });
-    if (clickEvent) emitClickSpark(clickEvent.clientX, clickEvent.clientY);
-    checkMilestones();
-    showToast('Look saved to archive');
-  } else if (!advanceDeck) {
-    state.savedOutfits = state.savedOutfits.filter(s => s.comboKey !== outfit.comboKey);
-    showToast('Removed from saved looks');
-  }
-  if (advanceDeck && ui.create.result?.outfits?.length) {
-    ui.create.deckIndex = (ui.create.deckIndex + 1) % ui.create.result.outfits.length;
-  }
-  render();
-}
-
-function handleDislikeOutfit(outfitId, comboKey = null) {
-  const outfit = findOutfitByRef(outfitId, comboKey);
-  if (!outfit) return;
-  state.reactions.push({
-    type: 'dislike',
-    comboKey: outfit.comboKey,
-    itemIds: (outfit.items || []).map(i => i.id),
-    createdAt: new Date().toISOString()
-  });
-  if (ui.create.result?.outfits) {
-    ui.create.result.outfits = ui.create.result.outfits.filter(o => o.id !== outfit.id);
-    if (ui.create.deckIndex >= ui.create.result.outfits.length) {
-      ui.create.deckIndex = 0;
-    }
-  }
-  showToast('Skipped — scoring updated');
-  render();
-}
-
-// Delegated Click Actions
+// Global Click Delegation
 document.addEventListener('click', (e) => {
   const target = e.target.closest('[data-action]');
   if (!target) return;
   const action = target.dataset.action;
 
-  if (action === 'go-tab') {
-    const tab = target.dataset.tab;
-    if (tab === 'create' && ui.activeTab !== 'create') {
-      // Fresh Occasion & Style choice every time entering Studio
-      ui.create.step = 'picker';
-      ui.create.occasionId = null;
-      ui.create.styleIds = [];
-      ui.create.lockedSlots = {};
-      ui.create.result = null;
-      ui.create.deckIndex = 0;
-    }
-    ui.activeTab = tab;
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-    render();
-  } else if (action === 'toggle-theme') {
-    state.theme = state.theme === 'dark' ? 'light' : 'dark';
-    render();
-  } else if (action === 'toast-info') {
-    showToast(target.dataset.msg);
+  if (action === 'scroll-to') {
+    document.getElementById(target.dataset.target)?.scrollIntoView({ behavior: 'smooth' });
   } else if (action === 'close-sheet') {
     closeSheet();
-  }
-
-  // Onboarding Quiz
-  else if (action === 'quiz-toggle-style') {
-    const s = target.dataset.style;
-    const arr = ui.quizDraft.favoriteStyles;
-    ui.quizDraft.favoriteStyles = arr.includes(s) ? arr.filter(x => x !== s) : [...arr, s];
-    render();
-  } else if (action === 'quiz-toggle-color') {
-    const col = target.dataset.color;
-    const arr = ui.quizDraft.usualColors;
-    ui.quizDraft.usualColors = arr.includes(col) ? arr.filter(x => x !== col) : [...arr, col];
-    render();
-  } else if (action === 'quiz-set-fit') {
-    ui.quizDraft.fitPreference = target.dataset.fit;
-    render();
-  } else if (action === 'quiz-set-expr') {
-    ui.quizDraft.genderExpression = target.dataset.expr;
-    render();
-  } else if (action === 'save-onboarding') {
-    state.user.tasteProfile = { ...ui.quizDraft };
-    state.user.onboardingCompleted = true;
-    ui.activeTab = 'closet';
-    showToast('Taste profile saved');
-    render();
-  } else if (action === 'open-onboarding') {
-    ui.activeTab = 'onboarding';
+  } else if (action === 'open-search') {
+    openSheet(renderSearchDrawer(state, ui), 'search');
+  } else if (action === 'open-looks-drawer') {
+    openSheet(renderLooksDrawer(state), 'looks');
+  } else if (action === 'open-inspire-drawer') {
+    openSheet(renderInspireDrawer(state, ui), 'inspire');
+  } else if (action === 'open-profile-drawer') {
+    openSheet(renderProfileDrawer(state, ui), 'profile');
+  } else if (action === 'toggle-poster-hud') {
+    ui.hidePosterHud = !ui.hidePosterHud;
     render();
   }
 
-  // Closet Workbench Tree & Quick Toggles
-  else if (action === 'select-tree') {
-    ui.closetKind = target.dataset.kind;
-    ui.closetCategory = target.dataset.cat;
+  // Runway Controls
+  else if (action === 'runway-prev') {
+    stepRunway(-1);
+  } else if (action === 'runway-next') {
+    stepRunway(1);
+  } else if (action === 'set-runway-idx') {
+    ui.runwayIndex = Number(target.dataset.idx) || 0;
     render();
-  } else if (action === 'set-closet-kind') {
-    ui.closetKind = target.dataset.kind;
-    ui.closetCategory = 'all';
-    render();
-  } else if (action === 'set-closet-cat') {
-    ui.closetCategory = target.dataset.cat;
-    render();
-  } else if (action === 'toggle-clean-only') {
-    ui.closetOnlyClean = !ui.closetOnlyClean;
-    render();
-  } else if (action === 'quick-toggle-fav') {
-    e.stopPropagation();
-    const item = state.items.find(i => i.id === target.dataset.id);
-    if (item) {
-      item.favoriteFlag = !item.favoriteFlag;
-      emitClickSpark(e.clientX, e.clientY);
-      render();
-    }
-  } else if (action === 'quick-toggle-laundry') {
-    e.stopPropagation();
-    const item = state.items.find(i => i.id === target.dataset.id);
-    if (item) {
-      item.laundryFlag = !item.laundryFlag;
-      showToast(item.laundryFlag ? 'Moved to laundry' : 'Marked clean');
-      render();
-    }
-  } else if (action === 'open-stats') {
-    openSheet(renderStatsSheet(state.items));
-  } else if (action === 'open-item-detail') {
-    const item = state.items.find(i => i.id === target.dataset.id);
-    if (item) openSheet(renderItemDetailSheet(item));
-  } else if (action === 'toggle-item-fav') {
-    const item = state.items.find(i => i.id === target.dataset.id);
-    if (item) {
-      item.favoriteFlag = !item.favoriteFlag;
-      saveState(state);
-      openSheet(renderItemDetailSheet(item));
-      render();
-    }
-  } else if (action === 'toggle-item-laundry') {
-    const item = state.items.find(i => i.id === target.dataset.id);
-    if (item) {
-      item.laundryFlag = !item.laundryFlag;
-      showToast(item.laundryFlag ? 'Moved to laundry' : 'Marked clean & ready');
-      saveState(state);
-      openSheet(renderItemDetailSheet(item));
-      render();
-    }
-  } else if (action === 'item-toggle-style') {
-    const item = state.items.find(i => i.id === target.dataset.id);
-    const st = target.dataset.style;
-    if (item) {
-      const tags = item.styleTags || [];
-      item.styleTags = tags.includes(st) ? tags.filter(t => t !== st) : [...tags, st];
-      saveState(state);
-      openSheet(renderItemDetailSheet(item));
-    }
-  } else if (action === 'duplicate-item') {
-    const item = state.items.find(i => i.id === target.dataset.id);
-    if (item) {
-      const copy = { ...item, id: `it_${Date.now()}`, name: `${item.name} (Copy)`, wearCount: 0, lastWorn: null };
-      state.items.unshift(copy);
-      closeSheet();
-      showToast('Item duplicated');
-      checkMilestones();
-      render();
-    }
-  } else if (action === 'delete-item') {
-    const id = target.dataset.id;
-    state.items = state.items.filter(i => i.id !== id);
-    closeSheet();
-    showToast('Item deleted (saved looks preserved)');
-    render();
-  }
-
-  // Add Item Sheet
-  else if (action === 'open-add-item') {
-    ui.bulkQueue = [];
-    ui.addDraft = createFreshDraft();
-    openSheet(renderAddItemSheet(ui.addDraft));
-  } else if (action === 'draft-set-kind') {
-    ui.addDraft = createFreshDraft({
-      kind: target.dataset.kind,
-      imageUrl: ui.addDraft.imageUrl,
-      cutoutUrl: ui.addDraft.cutoutUrl,
-      primaryColorName: ui.addDraft.primaryColorName,
-      primaryColorHex: ui.addDraft.primaryColorHex
-    });
-    openSheet(renderAddItemSheet(ui.addDraft));
-  } else if (action === 'draft-toggle-style') {
-    const s = target.dataset.style;
-    const arr = ui.addDraft.styleTags;
-    ui.addDraft.styleTags = arr.includes(s) ? arr.filter(x => x !== s) : [...arr, s];
-    openSheet(renderAddItemSheet(ui.addDraft));
-  } else if (action === 'confirm-add-item') {
-    syncDraftInputs();
-    const d = ui.addDraft;
-    const colorMeta = NAMED_COLORS.find(c => c.name === d.primaryColorName) || NAMED_COLORS[0];
-    const newItem = {
-      id: `it_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      userId: state.user.id,
-      name: d.name.trim() || `${d.primaryColorName} ${d.subType}`,
-      kind: d.kind,
-      category: d.category,
-      subType: d.subType,
-      imageUrl: d.imageUrl,
-      cutoutUrl: d.cutoutUrl,
-      primaryColorName: colorMeta.name,
-      primaryColorHex: colorMeta.hex,
-      secondaryColorName: '',
-      pattern: d.pattern,
-      material: d.material,
-      season: d.season,
-      formality: Number(d.formality) || 2,
-      styleTags: d.styleTags.length ? d.styleTags : ['casual'],
-      laundryFlag: false,
-      favoriteFlag: false,
-      archivedFlag: false,
-      wearCount: 0,
-      lastWorn: null
-    };
-    state.items.unshift(newItem);
-    emitClickSpark(e.clientX, e.clientY);
-    checkMilestones();
-
-    if (ui.bulkQueue.length && d.queueIndex < ui.bulkQueue.length - 1) {
-      const nextIdx = d.queueIndex + 1;
-      const nextProcessed = ui.bulkQueue[nextIdx];
-      ui.addDraft = createFreshDraft({
-        ...nextProcessed,
-        queueIndex: nextIdx,
-        queueTotal: ui.bulkQueue.length
-      });
-      openSheet(renderAddItemSheet(ui.addDraft));
+  } else if (action === 'toggle-runway-play') {
+    ui.runwayAutoplay = !ui.runwayAutoplay;
+    if (ui.runwayAutoplay) {
+      autoplayTimer = setInterval(() => stepRunway(1), 2600);
     } else {
-      closeSheet();
-      showToast(`Added "${newItem.name}"`);
+      clearInterval(autoplayTimer);
+      autoplayTimer = null;
     }
     render();
   }
 
-  // Outfit Studio Controls & Deck Navigation
+  // Fresh Occasion & Style Engine Picker
   else if (action === 'pick-occasion') {
     ui.create.occasionId = target.dataset.occasion;
     render();
@@ -519,27 +328,166 @@ document.addEventListener('click', (e) => {
   } else if (action === 'set-acc-level') {
     ui.create.accessoryLevel = target.dataset.level;
     render();
-  } else if (action === 'set-studio-mode') {
-    ui.create.viewMode = target.dataset.mode;
-    render();
-  } else if (action === 'deck-next') {
-    const len = ui.create.result?.outfits?.length || 1;
-    ui.create.deckIndex = (ui.create.deckIndex + 1) % len;
-    render();
-  } else if (action === 'deck-prev') {
-    const len = ui.create.result?.outfits?.length || 1;
-    ui.create.deckIndex = (ui.create.deckIndex - 1 + len) % len;
-    render();
-  } else if (action === 'generate-outfits' || action === 'regenerate-outfits') {
-    emitClickSpark(e.clientX, e.clientY);
+  } else if (action === 'generate-outfits') {
     runOutfitGeneration();
   }
 
-  // Outfit Reactions & Slot Swap
+  // Closet 01 & Drawer Filters
+  else if (action === 'set-drop-filter') {
+    ui.dropFilter = target.dataset.filter;
+    render();
+  } else if (action === 'set-drawer-kind') {
+    ui.closetKind = target.dataset.kind;
+    openSheet(renderSearchDrawer(state, ui), 'search');
+  } else if (action === 'toggle-clean-only') {
+    ui.closetOnlyClean = !ui.closetOnlyClean;
+    openSheet(renderSearchDrawer(state, ui), 'search');
+  }
+
+  // Item Quick Toggles & Inspector
+  else if (action === 'quick-toggle-fav') {
+    e.stopPropagation();
+    const item = state.items.find(i => i.id === target.dataset.id);
+    if (item) {
+      item.favoriteFlag = !item.favoriteFlag;
+      render();
+    }
+  } else if (action === 'quick-toggle-laundry') {
+    e.stopPropagation();
+    const item = state.items.find(i => i.id === target.dataset.id);
+    if (item) {
+      item.laundryFlag = !item.laundryFlag;
+      showToast(item.laundryFlag ? 'Moved to laundry' : 'Marked clean');
+      render();
+    }
+  } else if (action === 'open-item-detail') {
+    const item = state.items.find(i => i.id === target.dataset.id);
+    if (item) openSheet(renderItemDetailSheet(item), 'item');
+  } else if (action === 'toggle-item-fav') {
+    const item = state.items.find(i => i.id === target.dataset.id);
+    if (item) {
+      item.favoriteFlag = !item.favoriteFlag;
+      saveState(state);
+      openSheet(renderItemDetailSheet(item), 'item');
+      render();
+    }
+  } else if (action === 'toggle-item-laundry') {
+    const item = state.items.find(i => i.id === target.dataset.id);
+    if (item) {
+      item.laundryFlag = !item.laundryFlag;
+      saveState(state);
+      openSheet(renderItemDetailSheet(item), 'item');
+      render();
+    }
+  } else if (action === 'item-toggle-style') {
+    const item = state.items.find(i => i.id === target.dataset.id);
+    const st = target.dataset.style;
+    if (item) {
+      const tags = item.styleTags || [];
+      item.styleTags = tags.includes(st) ? tags.filter(t => t !== st) : [...tags, st];
+      saveState(state);
+      openSheet(renderItemDetailSheet(item), 'item');
+    }
+  } else if (action === 'duplicate-item') {
+    const item = state.items.find(i => i.id === target.dataset.id);
+    if (item) {
+      const copy = { ...item, id: `it_${Date.now()}`, name: `${item.name} (Copy)`, wearCount: 0, lastWorn: null };
+      state.items.unshift(copy);
+      closeSheet();
+      showToast('Item duplicated');
+      checkMilestones();
+      render();
+    }
+  } else if (action === 'delete-item') {
+    const id = target.dataset.id;
+    state.items = state.items.filter(i => i.id !== id);
+    closeSheet();
+    showToast('Item deleted');
+    render();
+  }
+
+  // Add Item Sheet
+  else if (action === 'open-add-item') {
+    ui.bulkQueue = [];
+    ui.addDraft = createFreshDraft();
+    openSheet(renderAddItemSheet(ui.addDraft), 'add');
+  } else if (action === 'draft-set-kind') {
+    ui.addDraft = createFreshDraft({
+      kind: target.dataset.kind,
+      imageUrl: ui.addDraft.imageUrl,
+      cutoutUrl: ui.addDraft.cutoutUrl,
+      primaryColorName: ui.addDraft.primaryColorName,
+      primaryColorHex: ui.addDraft.primaryColorHex
+    });
+    openSheet(renderAddItemSheet(ui.addDraft), 'add');
+  } else if (action === 'draft-toggle-style') {
+    const s = target.dataset.style;
+    const arr = ui.addDraft.styleTags;
+    ui.addDraft.styleTags = arr.includes(s) ? arr.filter(x => x !== s) : [...arr, s];
+    openSheet(renderAddItemSheet(ui.addDraft), 'add');
+  } else if (action === 'confirm-add-item') {
+    syncDraftInputs();
+    const d = ui.addDraft;
+    const colorMeta = NAMED_COLORS.find(c => c.name === d.primaryColorName) || NAMED_COLORS[0];
+    const newItem = {
+      id: `it_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      userId: state.user.id,
+      name: d.name.trim() || `${d.primaryColorName} ${d.subType}`,
+      kind: d.kind,
+      category: d.category,
+      subType: d.subType,
+      imageUrl: d.imageUrl,
+      cutoutUrl: d.cutoutUrl,
+      primaryColorName: colorMeta.name,
+      primaryColorHex: colorMeta.hex,
+      secondaryColorName: '',
+      pattern: 'solid',
+      material: 'cotton',
+      season: 'all-year',
+      formality: Number(d.formality) || 2,
+      styleTags: d.styleTags.length ? d.styleTags : ['casual'],
+      laundryFlag: false,
+      favoriteFlag: false,
+      archivedFlag: false,
+      wearCount: 0,
+      lastWorn: null
+    };
+    state.items.unshift(newItem);
+    checkMilestones();
+    if (ui.bulkQueue.length && d.queueIndex < ui.bulkQueue.length - 1) {
+      const nextIdx = d.queueIndex + 1;
+      ui.addDraft = createFreshDraft({
+        ...ui.bulkQueue[nextIdx],
+        queueIndex: nextIdx,
+        queueTotal: ui.bulkQueue.length
+      });
+      openSheet(renderAddItemSheet(ui.addDraft), 'add');
+    } else {
+      closeSheet();
+      showToast(`Added ${newItem.name}`);
+    }
+    render();
+  }
+
+  // Outfit Actions & Slot Swap
   else if (action === 'save-outfit') {
-    handleSaveOutfit(target.dataset.outfitId, target.dataset.combo, false, e);
-  } else if (action === 'dislike-outfit') {
-    handleDislikeOutfit(target.dataset.outfitId, target.dataset.combo);
+    const outfit = findOutfitByRef(target.dataset.outfitId, target.dataset.combo);
+    if (!outfit) return;
+    const exists = state.savedOutfits.some(s => s.comboKey === outfit.comboKey);
+    if (!exists) {
+      state.savedOutfits.unshift({
+        ...outfit,
+        savedAt: new Date().toISOString(),
+        itemRefs: (outfit.items || []).map(i => ({ id: i.id, name: i.name, subType: i.subType, primaryColorName: i.primaryColorName, cutoutUrl: i.cutoutUrl }))
+      });
+      state.reactions.push({ type: 'saved', comboKey: outfit.comboKey, itemIds: (outfit.items || []).map(i => i.id), createdAt: new Date().toISOString() });
+      checkMilestones();
+      showToast('Look saved');
+    } else {
+      state.savedOutfits = state.savedOutfits.filter(s => s.comboKey !== outfit.comboKey);
+      showToast('Removed from saved');
+    }
+    render();
   } else if (action === 'wear-outfit') {
     const outfit = findOutfitByRef(target.dataset.outfitId, target.dataset.combo);
     if (!outfit) return;
@@ -561,7 +509,6 @@ document.addEventListener('click', (e) => {
         itemRefs: itemList.map(i => ({ id: i.id, name: i.name, subType: i.subType, primaryColorName: i.primaryColorName, cutoutUrl: i.cutoutUrl }))
       });
     }
-    emitClickSpark(e.clientX, e.clientY);
     checkMilestones();
     showToast('Logged as worn today');
     render();
@@ -575,17 +522,18 @@ document.addEventListener('click', (e) => {
     const alts = getSwapAlternatives(outfit, slotKey, state.items);
     const currentId = outfit.slots?.[slotKey]?.id;
     const isLocked = ui.create.lockedSlots[slotKey] === currentId;
-    openSheet(renderSlotSwapSheet(outfit, slotKey, alts, isLocked));
+    openSheet(renderSlotSwapSheet(outfit, slotKey, alts, isLocked), 'swap');
+  } else if (action === 'toggle-lock-direct') {
+    const slot = target.dataset.slot;
+    const itemId = target.dataset.itemId;
+    if (ui.create.lockedSlots[slot] === itemId) delete ui.create.lockedSlots[slot];
+    else ui.create.lockedSlots[slot] = itemId;
+    render();
   } else if (action === 'toggle-lock-slot') {
     const slot = target.dataset.slot;
     const itemId = target.dataset.itemId;
-    if (ui.create.lockedSlots[slot] === itemId) {
-      delete ui.create.lockedSlots[slot];
-      showToast('Slot unlocked');
-    } else {
-      ui.create.lockedSlots[slot] = itemId;
-      showToast('Item locked for re-run');
-    }
+    if (ui.create.lockedSlots[slot] === itemId) delete ui.create.lockedSlots[slot];
+    else ui.create.lockedSlots[slot] = itemId;
     closeSheet();
     render();
   } else if (action === 'apply-slot-swap') {
@@ -600,31 +548,38 @@ document.addEventListener('click', (e) => {
       showToast(`Swapped in ${newItem.name}`);
       render();
     }
-  } else if (action === 'open-outfit-detail' || action === 'open-saved-detail') {
+  } else if (action === 'open-outfit-detail') {
     const outfit = findOutfitByRef(target.dataset.outfitId, target.dataset.combo);
     if (outfit) {
       const isSaved = state.savedOutfits.some(s => s.comboKey === outfit.comboKey);
-      openSheet(renderOutfitDetailSheet(outfit, isSaved));
+      openSheet(renderOutfitDetailSheet(outfit, isSaved), 'detail');
     }
   }
 
-  // Looks & Inspire
-  else if (action === 'set-looks-filter') {
-    ui.looksFilter = target.dataset.filter;
-    render();
-  } else if (action === 'set-inspire-style') {
+  // Inspire & Profile Actions
+  else if (action === 'set-inspire-style') {
     ui.inspireStyleId = target.dataset.style;
+    if (ui.activeDrawer === 'inspire') openSheet(renderInspireDrawer(state, ui), 'inspire');
     render();
   } else if (action === 'try-inspire-style') {
-    ui.activeTab = 'create';
-    ui.create.step = 'picker';
     ui.create.occasionId = 'casual_hangout';
     ui.create.styleIds = [target.dataset.style];
+    closeSheet();
+    runOutfitGeneration();
+  } else if (action === 'quiz-toggle-style') {
+    const s = target.dataset.style;
+    const arr = ui.quizDraft.favoriteStyles;
+    ui.quizDraft.favoriteStyles = arr.includes(s) ? arr.filter(x => x !== s) : [...arr, s];
+    openSheet(renderProfileDrawer(state, ui), 'profile');
+  } else if (action === 'quiz-set-fit') {
+    ui.quizDraft.fitPreference = target.dataset.fit;
+    openSheet(renderProfileDrawer(state, ui), 'profile');
+  } else if (action === 'save-onboarding') {
+    state.user.tasteProfile = { ...ui.quizDraft };
+    closeSheet();
+    showToast('Taste profile updated');
     render();
-  }
-
-  // Data Controls
-  else if (action === 'export-data') {
+  } else if (action === 'export-data') {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -632,10 +587,11 @@ document.addEventListener('click', (e) => {
     a.download = `fashiondrobe-export-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast('Wardrobe exported as JSON');
+    showToast('Wardrobe exported');
   } else if (action === 'load-demo-closet') {
     state = getDefaultState();
-    showToast('24-item starter closet restored');
+    closeSheet();
+    showToast('Starter closet restored');
     render();
   } else if (action === 'clear-all-data') {
     state.items = [];
@@ -643,7 +599,8 @@ document.addEventListener('click', (e) => {
     state.wearLogs = [];
     state.reactions = [];
     state.milestonesUnlocked = [];
-    showToast('All closet data deleted');
+    closeSheet();
+    showToast('Closet data cleared');
     render();
   }
 });
@@ -654,8 +611,6 @@ function syncDraftInputs() {
   const catEl = document.getElementById('draft-category');
   const subEl = document.getElementById('draft-subtype');
   const colEl = document.getElementById('draft-color');
-  const patEl = document.getElementById('draft-pattern');
-  const seaEl = document.getElementById('draft-season');
   const formEl = document.getElementById('draft-formality');
   if (nameEl) ui.addDraft.name = nameEl.value;
   if (catEl) ui.addDraft.category = catEl.value;
@@ -665,15 +620,13 @@ function syncDraftInputs() {
     const found = NAMED_COLORS.find(c => c.name === colEl.value);
     if (found) ui.addDraft.primaryColorHex = found.hex;
   }
-  if (patEl) ui.addDraft.pattern = patEl.value;
-  if (seaEl) ui.addDraft.season = seaEl.value;
   if (formEl) ui.addDraft.formality = Number(formEl.value);
 }
 
 document.addEventListener('input', (e) => {
   if (e.target.id === 'closet-search-input') {
     ui.closetSearch = e.target.value;
-    render();
+    openSheet(renderSearchDrawer(state, ui), 'search');
     const el = document.getElementById('closet-search-input');
     if (el) {
       el.focus();
@@ -684,18 +637,19 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', async (e) => {
   const id = e.target.id;
-  if (id === 'filter-color') { ui.closetColorFilter = e.target.value; render(); }
-  else if (id === 'filter-season') { ui.closetSeasonFilter = e.target.value; render(); }
-  else if (id === 'filter-style') { ui.closetStyleFilter = e.target.value; render(); }
-  else if (id === 'create-season') { ui.create.seasonFilter = e.target.value; }
-  else if (id === 'create-must-include') { ui.create.mustIncludeId = e.target.value || null; }
-  else if (id === 'draft-category' && ui.addDraft) {
+  if (id === 'filter-color') {
+    ui.closetColorFilter = e.target.value;
+    openSheet(renderSearchDrawer(state, ui), 'search');
+  } else if (id === 'filter-style') {
+    ui.closetStyleFilter = e.target.value;
+    openSheet(renderSearchDrawer(state, ui), 'search');
+  } else if (id === 'draft-category' && ui.addDraft) {
     syncDraftInputs();
     const catList = ui.addDraft.kind === 'accessory' ? ACCESSORY_TABS : CLOTHING_CATEGORIES;
     const cat = catList.find(c => c.id === ui.addDraft.category) || catList[0];
     ui.addDraft.subType = cat.subTypes[0];
     ui.addDraft.name = `${ui.addDraft.primaryColorName} ${ui.addDraft.subType}`;
-    openSheet(renderAddItemSheet(ui.addDraft));
+    openSheet(renderAddItemSheet(ui.addDraft), 'add');
   } else if (id === 'item-photo-upload') {
     const files = Array.from(e.target.files || []).slice(0, 20);
     if (!files.length) return;
@@ -708,9 +662,9 @@ document.addEventListener('change', async (e) => {
         queueIndex: 0,
         queueTotal: processed.length
       });
-      openSheet(renderAddItemSheet(ui.addDraft));
+      openSheet(renderAddItemSheet(ui.addDraft), 'add');
     } catch {
-      showToast('Could not process one of the selected images');
+      showToast('Could not process image');
     }
   }
 });
