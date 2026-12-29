@@ -1,12 +1,18 @@
 import {
   ACCESSORY_TABS,
   CLOTHING_CATEGORIES,
-  STYLES,
   makeItemSvg
 } from './data.js';
 import { NAMED_COLORS, processUploadedPhoto } from './color.js';
 import { generateOutfits, getSwapAlternatives } from './engine.js';
 import { computeWearStreak, getDefaultState, loadState, saveState } from './store.js';
+import {
+  animateDecryptedElements,
+  bindCardStackGestures,
+  emitClickSpark,
+  initInteractiveBits
+} from './bits/motion.js';
+import { renderDock } from './bits/Dock.js';
 import {
   renderAddItemSheet,
   renderClosetView,
@@ -36,6 +42,8 @@ const ui = {
   inspireStyleId: state.user.tasteProfile?.favoriteStyles?.[0] || 'goth',
   create: {
     step: 'picker', // 'picker' | 'results'
+    viewMode: 'stack', // 'stack' | 'grid'
+    deckIndex: 0,
     occasionId: null,
     styleIds: [],
     blendMode: false,
@@ -57,25 +65,23 @@ const ui = {
 };
 
 const viewportEl = document.getElementById('viewport');
-const navEl = document.getElementById('bottom-nav');
+const dockMountEl = document.getElementById('dock-mount');
+const telemetryEl = document.getElementById('topbar-telemetry');
 const backdropEl = document.getElementById('sheet-backdrop');
 const sheetEl = document.getElementById('sheet-panel');
 const toastStackEl = document.getElementById('toast-stack');
 
-const sidebarNavEl = document.getElementById('sidebar-nav');
+initInteractiveBits();
 
 function applyTheme() {
-  const theme = state.theme || 'light';
+  const theme = state.theme || 'dark';
   document.documentElement.setAttribute('data-theme', theme);
   const svgIcon = theme === 'dark'
     ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>'
     : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
 
-  document.querySelectorAll('.theme-icon-slot').forEach(el => {
+  document.querySelectorAll('.theme-icon-slot').forEach((el) => {
     el.innerHTML = svgIcon;
-  });
-  document.querySelectorAll('.theme-label-slot').forEach(el => {
-    el.textContent = theme === 'dark' ? 'Light mode' : 'Dark mode';
   });
 }
 
@@ -97,10 +103,10 @@ function checkMilestones() {
   const activeCount = state.items.filter(i => !i.archivedFlag).length;
   const streak = computeWearStreak(state.wearLogs);
   const checks = [
-    { key: 'items_5', cond: activeCount >= 5, msg: 'Milestone: First 5 items added!' },
-    { key: 'items_15', cond: activeCount >= 15, msg: 'Unlocked: 15 items ready — Outfit Generator active!' },
-    { key: 'first_save', cond: state.savedOutfits.length >= 1, msg: 'Milestone: First outfit saved!' },
-    { key: 'streak_7', cond: streak >= 7, msg: 'Milestone: 7-day wear streak!' }
+    { key: 'items_5', cond: activeCount >= 5, msg: 'Milestone: First 5 items added' },
+    { key: 'items_15', cond: activeCount >= 15, msg: 'Engine unlocked: 15+ wardrobe items' },
+    { key: 'first_save', cond: state.savedOutfits.length >= 1, msg: 'Milestone: First outfit saved' },
+    { key: 'streak_7', cond: streak >= 7, msg: 'Milestone: 7-day wear streak' }
   ];
   for (const c of checks) {
     if (c.cond && !state.milestonesUnlocked.includes(c.key)) {
@@ -129,7 +135,7 @@ function createFreshDraft(overrides = {}) {
     pattern: 'solid',
     material: 'cotton',
     season: 'all-year',
-    formality: kind === 'accessory' ? 2 : 2,
+    formality: 2,
     styleTags: ['casual', 'minimalist'],
     imageUrl: overrides.imageUrl || svg,
     cutoutUrl: overrides.cutoutUrl || svg,
@@ -155,14 +161,14 @@ function render() {
   applyTheme();
   saveState(state);
 
-  // Update desktop sidebar & mobile bottom nav active states
-  navEl.querySelectorAll('.nav-tab').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.tab === ui.activeTab);
-  });
-  if (sidebarNavEl) {
-    sidebarNavEl.querySelectorAll('.side-link').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.tab === ui.activeTab);
-    });
+  const activeCount = state.items.filter(i => !i.archivedFlag).length;
+  const cleanCount = state.items.filter(i => !i.archivedFlag && !i.laundryFlag).length;
+  if (telemetryEl) {
+    telemetryEl.textContent = `${cleanCount}/${activeCount} READY · ${state.savedOutfits.length} SAVED`;
+  }
+
+  if (dockMountEl) {
+    dockMountEl.innerHTML = renderDock(ui.activeTab);
   }
 
   if (ui.activeTab === 'onboarding') {
@@ -178,19 +184,31 @@ function render() {
   } else if (ui.activeTab === 'profile') {
     viewportEl.innerHTML = renderProfileView(state);
   }
+
+  animateDecryptedElements(viewportEl);
+
+  // Bind swipe/drag physics for ReactBits CardStack when in Deck mode
+  const stackEl = document.getElementById('rb-card-stack');
+  if (stackEl) {
+    bindCardStackGestures(
+      stackEl,
+      (outfitId) => handleDislikeOutfit(outfitId),
+      (outfitId) => handleSaveOutfit(outfitId, null, true)
+    );
+  }
 }
 
 function runOutfitGeneration() {
   const c = ui.create;
   if (!c.occasionId || !c.styleIds.length) return;
 
-  // Remember last choice visually (never auto-applied)
   state.lastCreatedChoice = {
     occasionId: c.occasionId,
     styleIds: [...c.styleIds]
   };
 
   c.isGenerating = true;
+  c.deckIndex = 0;
   render();
 
   setTimeout(() => {
@@ -208,7 +226,7 @@ function runOutfitGeneration() {
     c.isGenerating = false;
     c.step = 'results';
     render();
-  }, 420);
+  }, 360);
 }
 
 function findOutfitByRef(outfitId, comboKey) {
@@ -217,7 +235,61 @@ function findOutfitByRef(outfitId, comboKey) {
   return state.savedOutfits.find(o => o.comboKey === comboKey || o.id === outfitId);
 }
 
-// Global delegated click handler
+function handleSaveOutfit(outfitId, comboKey = null, advanceDeck = false, clickEvent = null) {
+  const outfit = findOutfitByRef(outfitId, comboKey);
+  if (!outfit) return;
+  const exists = state.savedOutfits.some(s => s.comboKey === outfit.comboKey);
+  if (!exists) {
+    state.savedOutfits.unshift({
+      ...outfit,
+      savedAt: new Date().toISOString(),
+      itemRefs: (outfit.items || []).map(i => ({
+        id: i.id,
+        name: i.name,
+        subType: i.subType,
+        primaryColorName: i.primaryColorName,
+        cutoutUrl: i.cutoutUrl
+      }))
+    });
+    state.reactions.push({
+      type: 'saved',
+      comboKey: outfit.comboKey,
+      itemIds: (outfit.items || []).map(i => i.id),
+      createdAt: new Date().toISOString()
+    });
+    if (clickEvent) emitClickSpark(clickEvent.clientX, clickEvent.clientY);
+    checkMilestones();
+    showToast('Look saved to archive');
+  } else if (!advanceDeck) {
+    state.savedOutfits = state.savedOutfits.filter(s => s.comboKey !== outfit.comboKey);
+    showToast('Removed from saved looks');
+  }
+  if (advanceDeck && ui.create.result?.outfits?.length) {
+    ui.create.deckIndex = (ui.create.deckIndex + 1) % ui.create.result.outfits.length;
+  }
+  render();
+}
+
+function handleDislikeOutfit(outfitId, comboKey = null) {
+  const outfit = findOutfitByRef(outfitId, comboKey);
+  if (!outfit) return;
+  state.reactions.push({
+    type: 'dislike',
+    comboKey: outfit.comboKey,
+    itemIds: (outfit.items || []).map(i => i.id),
+    createdAt: new Date().toISOString()
+  });
+  if (ui.create.result?.outfits) {
+    ui.create.result.outfits = ui.create.result.outfits.filter(o => o.id !== outfit.id);
+    if (ui.create.deckIndex >= ui.create.result.outfits.length) {
+      ui.create.deckIndex = 0;
+    }
+  }
+  showToast('Skipped — scoring updated');
+  render();
+}
+
+// Delegated Click Actions
 document.addEventListener('click', (e) => {
   const target = e.target.closest('[data-action]');
   if (!target) return;
@@ -225,16 +297,17 @@ document.addEventListener('click', (e) => {
 
   if (action === 'go-tab') {
     const tab = target.dataset.tab;
-    if (tab === 'create') {
-      // Every Create tap starts fresh with Occasion + Style picker
+    if (tab === 'create' && ui.activeTab !== 'create') {
+      // Fresh Occasion & Style choice every time entering Studio
       ui.create.step = 'picker';
       ui.create.occasionId = null;
       ui.create.styleIds = [];
       ui.create.lockedSlots = {};
       ui.create.result = null;
+      ui.create.deckIndex = 0;
     }
     ui.activeTab = tab;
-    viewportEl.scrollTop = 0;
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     render();
   } else if (action === 'toggle-theme') {
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
@@ -273,8 +346,12 @@ document.addEventListener('click', (e) => {
     render();
   }
 
-  // Closet actions
-  else if (action === 'set-closet-kind') {
+  // Closet Workbench Tree & Quick Toggles
+  else if (action === 'select-tree') {
+    ui.closetKind = target.dataset.kind;
+    ui.closetCategory = target.dataset.cat;
+    render();
+  } else if (action === 'set-closet-kind') {
     ui.closetKind = target.dataset.kind;
     ui.closetCategory = 'all';
     render();
@@ -284,6 +361,22 @@ document.addEventListener('click', (e) => {
   } else if (action === 'toggle-clean-only') {
     ui.closetOnlyClean = !ui.closetOnlyClean;
     render();
+  } else if (action === 'quick-toggle-fav') {
+    e.stopPropagation();
+    const item = state.items.find(i => i.id === target.dataset.id);
+    if (item) {
+      item.favoriteFlag = !item.favoriteFlag;
+      emitClickSpark(e.clientX, e.clientY);
+      render();
+    }
+  } else if (action === 'quick-toggle-laundry') {
+    e.stopPropagation();
+    const item = state.items.find(i => i.id === target.dataset.id);
+    if (item) {
+      item.laundryFlag = !item.laundryFlag;
+      showToast(item.laundryFlag ? 'Moved to laundry' : 'Marked clean');
+      render();
+    }
   } else if (action === 'open-stats') {
     openSheet(renderStatsSheet(state.items));
   } else if (action === 'open-item-detail') {
@@ -301,7 +394,7 @@ document.addEventListener('click', (e) => {
     const item = state.items.find(i => i.id === target.dataset.id);
     if (item) {
       item.laundryFlag = !item.laundryFlag;
-      showToast(item.laundryFlag ? 'Moved to laundry (excluded from outfits)' : 'Marked clean & ready');
+      showToast(item.laundryFlag ? 'Moved to laundry' : 'Marked clean & ready');
       saveState(state);
       openSheet(renderItemDetailSheet(item));
       render();
@@ -329,7 +422,7 @@ document.addEventListener('click', (e) => {
     const id = target.dataset.id;
     state.items = state.items.filter(i => i.id !== id);
     closeSheet();
-    showToast('Item deleted (saved looks stay readable)');
+    showToast('Item deleted (saved looks preserved)');
     render();
   }
 
@@ -380,6 +473,7 @@ document.addEventListener('click', (e) => {
       lastWorn: null
     };
     state.items.unshift(newItem);
+    emitClickSpark(e.clientX, e.clientY);
     checkMilestones();
 
     if (ui.bulkQueue.length && d.queueIndex < ui.bulkQueue.length - 1) {
@@ -393,12 +487,12 @@ document.addEventListener('click', (e) => {
       openSheet(renderAddItemSheet(ui.addDraft));
     } else {
       closeSheet();
-      showToast(`Added "${newItem.name}" to closet`);
+      showToast(`Added "${newItem.name}"`);
     }
     render();
   }
 
-  // Create Outfit Flow
+  // Outfit Studio Controls & Deck Navigation
   else if (action === 'pick-occasion') {
     ui.create.occasionId = target.dataset.occasion;
     render();
@@ -425,54 +519,27 @@ document.addEventListener('click', (e) => {
   } else if (action === 'set-acc-level') {
     ui.create.accessoryLevel = target.dataset.level;
     render();
-  } else if (action === 'generate-outfits' || action === 'regenerate-outfits') {
-    runOutfitGeneration();
-  } else if (action === 'create-start-over') {
-    ui.create.step = 'picker';
-    ui.create.occasionId = null;
-    ui.create.styleIds = [];
-    ui.create.lockedSlots = {};
+  } else if (action === 'set-studio-mode') {
+    ui.create.viewMode = target.dataset.mode;
     render();
+  } else if (action === 'deck-next') {
+    const len = ui.create.result?.outfits?.length || 1;
+    ui.create.deckIndex = (ui.create.deckIndex + 1) % len;
+    render();
+  } else if (action === 'deck-prev') {
+    const len = ui.create.result?.outfits?.length || 1;
+    ui.create.deckIndex = (ui.create.deckIndex - 1 + len) % len;
+    render();
+  } else if (action === 'generate-outfits' || action === 'regenerate-outfits') {
+    emitClickSpark(e.clientX, e.clientY);
+    runOutfitGeneration();
   }
 
   // Outfit Reactions & Slot Swap
   else if (action === 'save-outfit') {
-    const outfit = findOutfitByRef(target.dataset.outfitId, target.dataset.combo);
-    if (!outfit) return;
-    const exists = state.savedOutfits.some(s => s.comboKey === outfit.comboKey);
-    if (!exists) {
-      state.savedOutfits.unshift({
-        ...outfit,
-        savedAt: new Date().toISOString(),
-        itemRefs: (outfit.items || []).map(i => ({ id: i.id, name: i.name, subType: i.subType, primaryColorName: i.primaryColorName, cutoutUrl: i.cutoutUrl }))
-      });
-      state.reactions.push({
-        type: 'saved',
-        comboKey: outfit.comboKey,
-        itemIds: (outfit.items || []).map(i => i.id),
-        createdAt: new Date().toISOString()
-      });
-      checkMilestones();
-      showToast('Look saved for offline viewing');
-    } else {
-      state.savedOutfits = state.savedOutfits.filter(s => s.comboKey !== outfit.comboKey);
-      showToast('Removed from saved looks');
-    }
-    render();
+    handleSaveOutfit(target.dataset.outfitId, target.dataset.combo, false, e);
   } else if (action === 'dislike-outfit') {
-    const outfit = findOutfitByRef(target.dataset.outfitId, target.dataset.combo);
-    if (!outfit) return;
-    state.reactions.push({
-      type: 'dislike',
-      comboKey: outfit.comboKey,
-      itemIds: (outfit.items || []).map(i => i.id),
-      createdAt: new Date().toISOString()
-    });
-    if (ui.create.result?.outfits) {
-      ui.create.result.outfits = ui.create.result.outfits.filter(o => o.id !== outfit.id);
-    }
-    showToast('Skipped — future rankings tuned');
-    render();
+    handleDislikeOutfit(target.dataset.outfitId, target.dataset.combo);
   } else if (action === 'wear-outfit') {
     const outfit = findOutfitByRef(target.dataset.outfitId, target.dataset.combo);
     if (!outfit) return;
@@ -494,8 +561,9 @@ document.addEventListener('click', (e) => {
         itemRefs: itemList.map(i => ({ id: i.id, name: i.name, subType: i.subType, primaryColorName: i.primaryColorName, cutoutUrl: i.cutoutUrl }))
       });
     }
+    emitClickSpark(e.clientX, e.clientY);
     checkMilestones();
-    showToast('Logged as worn today!');
+    showToast('Logged as worn today');
     render();
   } else if (action === 'open-slot-swap') {
     const outfit = findOutfitByRef(target.dataset.outfitId);
@@ -516,7 +584,7 @@ document.addEventListener('click', (e) => {
       showToast('Slot unlocked');
     } else {
       ui.create.lockedSlots[slot] = itemId;
-      showToast('Item locked for regeneration');
+      showToast('Item locked for re-run');
     }
     closeSheet();
     render();
@@ -555,7 +623,7 @@ document.addEventListener('click', (e) => {
     render();
   }
 
-  // Profile Data Controls
+  // Data Controls
   else if (action === 'export-data') {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -602,7 +670,6 @@ function syncDraftInputs() {
   if (formEl) ui.addDraft.formality = Number(formEl.value);
 }
 
-// Input & Select Change Listeners
 document.addEventListener('input', (e) => {
   if (e.target.id === 'closet-search-input') {
     ui.closetSearch = e.target.value;
@@ -632,7 +699,7 @@ document.addEventListener('change', async (e) => {
   } else if (id === 'item-photo-upload') {
     const files = Array.from(e.target.files || []).slice(0, 20);
     if (!files.length) return;
-    showToast(`Removing background for ${files.length} photo${files.length > 1 ? 's' : ''}...`);
+    showToast(`Processing ${files.length} photo${files.length > 1 ? 's' : ''}...`);
     try {
       const processed = await Promise.all(files.map(processUploadedPhoto));
       ui.bulkQueue = processed;

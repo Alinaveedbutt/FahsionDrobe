@@ -1,10 +1,10 @@
 import { createStarterCloset } from './data.js';
 
-const STORAGE_KEY = 'fashiondrobe_state_v2';
+const STORAGE_KEY = 'fashiondrobe_state_v3';
 
 export function getDefaultState() {
   return {
-    theme: 'light',
+    theme: 'dark',
     user: {
       id: 'user_1',
       email: 'ali@fashiondrobe.app',
